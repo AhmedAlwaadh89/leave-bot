@@ -44,6 +44,18 @@ STATUS_LABELS = {
 
 UNPAID_SUFFIX = ' (بدون راتب)'
 
+# Leaves and work duties are often recorded after the fact, so past dates are allowed.
+# This only guards against typos (e.g. a wrong year).
+MAX_PAST_DAYS = 366
+
+
+def past_date_error(start_date):
+    """Return an error message if the date is unreasonably far in the past, else None."""
+    from datetime import date as _date, timedelta as _td
+    if start_date < _date.today() - _td(days=MAX_PAST_DAYS):
+        return "التاريخ قديم جداً (أكثر من سنة). تأكد من السنة."
+    return None
+
 
 # --------------------------------------------------------------------------
 # Formatting helpers

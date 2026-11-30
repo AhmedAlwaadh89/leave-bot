@@ -20,7 +20,7 @@ import hashlib
 import logging
 import threading
 import time
-from datetime import date
+
 from functools import wraps
 
 from flask import Blueprint, flash, g, redirect, render_template, request, session as web_session, url_for
@@ -314,8 +314,9 @@ def new_request():
     except ValueError as e:
         return again(str(e))
 
-    if start_date < date.today():
-        return again("لا يمكن أن يكون التاريخ في الماضي.")
+    past_error = logic.past_date_error(start_date)
+    if past_error:
+        return again(past_error)
     if leave_type in (logic.DAILY, logic.UNPAID) and not start_time and logic.calculate_leave_days(start_date, end_date) == 0:
         return again("الفترة المختارة لا تحتوي أي يوم عمل.")
     if leave_type == logic.HOURLY and not logic.is_working_day(start_date):

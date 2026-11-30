@@ -228,10 +228,23 @@ class TestRequests(PortalTestCase):
         self.post(f'/me/cancel/{req.id}')
         self.assertEqual(self.session.get(LeaveRequest, req.id).status, 'cancelled')
 
-    def test_past_date_rejected(self):
-        y = (date.today() - timedelta(days=2)).isoformat()
-        r = self.post('/me/new', {'leave_type': 'يومية', 'start_date': y, 'end_date': y, 'reason': 'x'})
-        self.assertIn('الماضي'.encode(), r.data)
+    def test_past_dates_allowed(self):
+        # A leave taken earlier, recorded after the fact
+        d = date.today() - timedelta(days=3)
+        while d.weekday() == 4:
+            d -= timedelta(days=1)
+        r = self.post('/me/new', {'leave_type': 'يومية', 'start_date': d.isoformat(), 'end_date': d.isoformat(), 'reason': 'مرض'})
+        self.assertEqual(r.status_code, 302)
+        # A past work duty
+        d2 = d - timedelta(days=7)
+        r = self.post('/me/new', {'leave_type': 'مهمة عمل', 'start_date': d2.isoformat(), 'end_date': d2.isoformat(), 'reason': 'زيارة'})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(self.session.query(LeaveRequest).count(), 2)
+
+    def test_typo_year_rejected(self):
+        old = (date.today() - timedelta(days=500)).isoformat()
+        r = self.post('/me/new', {'leave_type': 'مهمة عمل', 'start_date': old, 'end_date': old, 'reason': 'x'})
+        self.assertIn('قديم جداً'.encode(), r.data)
         self.assertEqual(self.session.query(LeaveRequest).count(), 0)
 
     def test_employee_cannot_access_manage_and_manager_cannot_self_approve(self):
