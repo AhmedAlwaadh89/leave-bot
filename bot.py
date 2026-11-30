@@ -9,9 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from sqlalchemy import or_  # noqa: E402
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup  # noqa: E402
-from telegram.constants import ParseMode  # noqa: E402
 from telegram.ext import (  # noqa: E402
     Application,
     CommandHandler,
@@ -347,7 +345,7 @@ async def leave_type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 def _parse_date(text):
-    parsed = dateparser.parse(text, settings={'DATE_ORDER': 'YMD', 'PREFER_DATES_FROM': 'future'})
+    parsed = dateparser.parse(text, settings={'DATE_ORDER': 'YMD'})
     return parsed.date() if parsed else None
 
 
@@ -356,8 +354,9 @@ async def leave_start_date_handler(update: Update, context: ContextTypes.DEFAULT
     if not leave_date:
         await update.message.reply_text("لم أتمكن من فهم التاريخ. يرجى المحاولة مرة أخرى (مثال: 2025-10-25 أو 'غداً'):")
         return LEAVE_START_DATE
-    if leave_date < date.today():
-        await update.message.reply_text("لا يمكن أن يكون التاريخ في الماضي. حاول مرة أخرى:")
+    past_error = logic.past_date_error(leave_date)
+    if past_error:
+        await update.message.reply_text(past_error + " حاول مرة أخرى:")
         return LEAVE_START_DATE
 
     context.user_data['start_date'] = leave_date
