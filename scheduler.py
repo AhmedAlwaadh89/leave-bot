@@ -68,6 +68,8 @@ def remind_pending_requests():
             lines.append(balance_hint(r.employee))
         lines.append("\nاستخدم قائمة المدير ← مراجعة الطلبات، أو لوحة الويب.")
         notifier.notify_managers("\n".join(lines))
+        notifier.send_push(notifier.manager_ids(), f"⏰ {len(stale)} طلب إجازة بانتظار قرارك منذ أكثر من {REMINDER_AGE_HOURS} ساعة.",
+                           title="تذكير بالطلبات المعلّقة", url="/me/manage", tag="pending-reminder")
     except Exception as e:
         logger.error("Error sending pending reminder: %s", e)
     finally:

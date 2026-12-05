@@ -22,6 +22,7 @@ from telegram.ext import (  # noqa: E402
 
 from database import session, Employee, LeaveRequest, NotificationLog  # noqa: E402
 import leave_logic as logic  # noqa: E402
+import notifier  # noqa: E402
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -200,6 +201,9 @@ async def notify_managers_new_request(context, req: LeaveRequest):
         request_type='leave', target_id=req.id,
         exclude_telegram_id=req.employee.telegram_id,
     )
+    notifier.push(notifier.manager_ids(exclude_employee_id=req.employee_id),
+                  f"{req.employee.full_name}: {req.leave_type} {logic.leave_details(req)}",
+                  title=f"📩 طلب جديد #{req.id}", url="/me/manage")
 
 
 # --------------------------------------------------------------------------
@@ -280,6 +284,8 @@ async def department_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"👤 موظف جديد ينتظر الموافقة:\nالاسم: {full_name}\nالقسم: {department}\nID: {new_employee.id}",
         reply_markup=keyboard, request_type='user', target_id=new_employee.id,
     )
+    notifier.push(notifier.manager_ids(), f"{full_name} ({department}) سجّل وينتظر موافقتك.",
+                  title="👤 تسجيل موظف جديد", url="/me/manage")
     return ConversationHandler.END
 
 
@@ -574,8 +580,11 @@ async def replacement_employee_handler(update: Update, context: ContextTypes.DEF
         f"طلب بديل: الموظف {requester.full_name} يطلب منك أن تكون بديلاً له في إجازته "
         f"{logic.leave_details(new_request)}."
     )
+    notifier.push([replacement.id], f"{requester.full_name} يطلب أن تكون بديلاً له {logic.leave_details(new_request)}.",
+                  title="🤝 طلب بديل", url="/me")
     try:
-        await context.bot.send_message(chat_id=replacement.telegram_id, text=msg_text, reply_markup=keyboard)
+        if replacement.telegram_id:
+            await context.bot.send_message(chat_id=replacement.telegram_id, text=msg_text, reply_markup=keyboard)
         await safe_edit(query, f"تم إرسال الطلب للموظف البديل {replacement.full_name}. بانتظار موافقته...")
     except Exception as e:
         logger.error("Failed to send message to replacement: %s", e)
@@ -607,10 +616,13 @@ async def replacement_response_handler(update: Update, context: ContextTypes.DEF
             leave_request.replacement_approval_status = 'accepted'
             session.commit()
             await safe_edit(query, "شكراً لك. تم قبول طلب البديل.")
-            await context.bot.send_message(
-                requester.telegram_id,
-                f"وافق {leave_request.replacement_employee.full_name} على أن يكون بديلاً لك. تم رفع الطلب للإدارة.",
-            )
+            if requester.telegram_id:
+                await context.bot.send_message(
+                    requester.telegram_id,
+                    f"وافق {leave_request.replacement_employee.full_name} على أن يكون بديلاً لك. تم رفع الطلب للإدارة.",
+                )
+            notifier.push([requester.id], f"وافق {leave_request.replacement_employee.full_name} على أن يكون بديلاً لك.",
+                          title="🤝 وافق البديل", url="/me")
             await notify_managers_new_request(context, leave_request)
         else:
             leave_request.replacement_approval_status = 'rejected'
@@ -618,10 +630,13 @@ async def replacement_response_handler(update: Update, context: ContextTypes.DEF
             leave_request.approved_by = f"البديل {leave_request.replacement_employee.full_name} رفض"
             session.commit()
             await safe_edit(query, "تم رفض طلب البديل.")
-            await context.bot.send_message(
-                requester.telegram_id,
-                f"عذراً، رفض {leave_request.replacement_employee.full_name} طلب البديل. تم إلغاء طلب الإجازة #{leave_request.id}. يمكنك تقديم طلب جديد ببديل آخر.",
-            )
+            if requester.telegram_id:
+                await context.bot.send_message(
+                    requester.telegram_id,
+                    f"عذراً، رفض {leave_request.replacement_employee.full_name} طلب البديل. تم إلغاء طلب الإجازة #{leave_request.id}. يمكنك تقديم طلب جديد ببديل آخر.",
+                )
+            notifier.push([requester.id], f"رفض {leave_request.replacement_employee.full_name} أن يكون بديلاً لك. أُلغي الطلب #{leave_request.id}.",
+                          title="🤝 رفض البديل", url="/me")
     except Exception as e:
         logger.exception("Error in replacement_response_handler: %s", e)
         session.rollback()
@@ -702,6 +717,7 @@ async def approve_leave_logic(context, query, req_id: int, admin_id: int, conver
         )
     except Exception as e:
         logger.error("Failed to notify employee %s of approval: %s", emp.telegram_id, e)
+    notifier.push([emp.id], f"{req.leave_type} {details}{note}", title=f"✅ تمت الموافقة على طلبك #{req.id}", url="/me")
 
     await finalize_notifications(
         context, 'leave', req.id,
@@ -724,6 +740,7 @@ async def reject_leave_logic(context, query, req_id: int, admin_id: int):
         await context.bot.send_message(emp.telegram_id, f"❌ نأسف، تم رفض طلب إجازتك رقم {req.id} من قبل {admin_name}.\nالتفاصيل: {details}")
     except Exception as e:
         logger.error("Failed to notify employee %s of rejection: %s", emp.telegram_id, e)
+    notifier.push([emp.id], f"{req.leave_type} {details}", title=f"❌ تم رفض طلبك #{req.id}", url="/me")
     await finalize_notifications(
         context, 'leave', req.id,
         f"❌ تم رفض طلب الإجازة (ID: {req.id}) للموظف {emp.full_name} من قبل {admin_name}.\nالتفاصيل: {details}",
@@ -744,6 +761,7 @@ async def approve_user_logic(context, query, user_id: int, admin_id: int):
         await context.bot.send_message(user.telegram_id, "تهانينا! تمت الموافقة على حسابك. اضغط /start للبدء.")
     except Exception as e:
         logger.error("Failed to notify new user %s: %s", user.telegram_id, e)
+    notifier.push([user.id], "تم تفعيل حسابك. يمكنك الآن تقديم الطلبات.", title="✅ تم تفعيل حسابك", url="/me")
     await finalize_notifications(
         context, 'user', user_id, f"✅ تمت الموافقة على الموظف {user.full_name} من قبل {manager_name(admin_id)}.", acting_telegram_id=admin_id,
     )
