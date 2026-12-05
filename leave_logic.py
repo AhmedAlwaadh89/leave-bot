@@ -492,7 +492,7 @@ def delete_employee(emp_id: int, acting_emp_id: Optional[int] = None) -> Tuple[b
     Permanently delete an employee with all their requests.
     Returns (ok, message, telegram_id).
     """
-    from database import NotificationLog
+    from database import NotificationLog, PushSubscription
     emp = session.get(Employee, emp_id)
     if not emp:
         return False, "الموظف غير موجود.", None
@@ -508,6 +508,7 @@ def delete_employee(emp_id: int, acting_emp_id: Optional[int] = None) -> Tuple[b
         )
         session.query(NotificationLog).filter(NotificationLog.manager_telegram_id == tid).delete()
         session.query(NotificationLog).filter_by(request_type='user', target_id=emp.id).delete()
+        session.query(PushSubscription).filter_by(employee_id=emp.id).delete()
         session.delete(emp)
         session.commit()
     except Exception:

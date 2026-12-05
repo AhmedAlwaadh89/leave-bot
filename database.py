@@ -96,6 +96,18 @@ class NotificationLog(Base):
     message_id = Column(BigInteger, nullable=False)
 
 
+class PushSubscription(Base):
+    """A browser/phone that agreed to receive web push notifications for an employee."""
+    __tablename__ = 'push_subscriptions'
+    id = Column(Integer, primary_key=True)
+    employee_id = Column(Integer, ForeignKey('employees.id'), nullable=False, index=True)
+    endpoint = Column(String, nullable=False, unique=True)
+    p256dh = Column(String, nullable=False)
+    auth = Column(String, nullable=False)
+    user_agent = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class Holiday(Base):
     """Official holidays (excluded from daily leave calculation)."""
     __tablename__ = 'holidays'

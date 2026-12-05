@@ -141,7 +141,7 @@ app.register_blueprint(portal_bp)
 def csrf_protect():
     if request.method == 'POST':
         token_in_session = flask_session.get('_csrf_token')
-        token_in_form = request.form.get('_csrf_token')
+        token_in_form = request.form.get('_csrf_token') or request.headers.get('X-CSRF-Token')
         if not token_in_session or not token_in_form or not secrets.compare_digest(token_in_session, token_in_form):
             abort(400, description="CSRF token missing or invalid.")
 
@@ -153,6 +153,11 @@ def send_notification(telegram_id, message):
 
 def finalize_leave_notifications(req_id, text):
     return notifier.finalize_leave_notifications(req_id, text)
+
+
+def push_employee(employee_id, body, title, url='/me'):
+    """Web push to an employee's phones (works without Telegram)."""
+    notifier.push([employee_id], body, title=title, url=url)
 
 
 # --- Form parsing helpers (shared with the employee portal) ---
@@ -230,6 +235,7 @@ def approve_request(request_id):
         f"✅ تمت الموافقة على طلب الإجازة الخاص بك (ID: {request_id}) من قبل {WEB_ADMIN_LABEL}{note}.\n"
         f"التفاصيل: {logic.leave_details(req)}\nرصيدك المتبقي: {logic.fmt(employee.daily_leave_balance)} يوم | {logic.fmt(employee.hourly_leave_balance)} ساعة",
     )
+    push_employee(employee.id, f"{req.leave_type} {logic.leave_details(req)}{note}", f"✅ تمت الموافقة على طلبك #{request_id}")
     finalize_leave_notifications(
         request_id,
         f"✅ تمت الموافقة على طلب الإجازة (ID: {request_id}) للموظف {employee.full_name} من قبل {WEB_ADMIN_LABEL}{note}.\n"
@@ -248,6 +254,7 @@ def reject_request(request_id):
     req = result.request
     flash(f"تم رفض الطلب #{request_id}.", "success")
     send_notification(req.employee.telegram_id, f"❌ تم رفض طلب الإجازة الخاص بك (ID: {request_id}) من قبل {WEB_ADMIN_LABEL}.")
+    push_employee(req.employee_id, f"{req.leave_type} {logic.leave_details(req)}", f"❌ تم رفض طلبك #{request_id}")
     finalize_leave_notifications(
         request_id,
         f"❌ تم رفض طلب الإجازة (ID: {request_id}) للموظف {req.employee.full_name} من قبل {WEB_ADMIN_LABEL}.\n"
@@ -259,12 +266,15 @@ def reject_request(request_id):
 @app.route('/delete/<int:request_id>', methods=['POST'])
 @requires_auth
 def delete_request(request_id):
+    existing = session.get(LeaveRequest, request_id)
+    owner_id = existing.employee_id if existing else None
     telegram_id, restored = logic.delete_request(request_id)
-    if telegram_id is None:
+    if owner_id is None:
         flash("الطلب غير موجود.", "error")
         return redirect(url_for('index'))
     flash("تم حذف الطلب بنجاح." + (" وتمت استعادة الرصيد المخصوم." if restored else ""), "success")
     send_notification(telegram_id, f"تم حذف طلب الإجازة رقم {request_id} من قبل الإدارة." + (" تمت استعادة الرصيد المخصوم." if restored else ""))
+    push_employee(owner_id, "حذفت الإدارة هذا الطلب." + (" تمت استعادة الرصيد المخصوم." if restored else ""), f"🗑 حُذف طلبك #{request_id}")
     session.query(NotificationLog).filter_by(request_type='leave', target_id=request_id).delete()
     session.commit()
     return redirect(url_for('index'))
@@ -327,6 +337,7 @@ def edit_request(request_id):
             leave_request.employee.telegram_id,
             f"تنبيه: قام المسؤول بتعديل طلب الإجازة الخاص بك (ID: {request_id}).\nالتفاصيل الجديدة: {logic.leave_details(leave_request)}",
         )
+        push_employee(leave_request.employee_id, f"التفاصيل الجديدة: {logic.leave_details(leave_request)}", f"✏️ عدّلت الإدارة طلبك #{request_id}")
         return redirect(url_for('index'))
 
     return render_template('edit_request.html', request=leave_request)
@@ -385,6 +396,7 @@ def approve_user_web(user_id):
         if res.ok:
             flash(f"تمت الموافقة على الموظف {user.full_name}.", "success")
             send_notification(user.telegram_id, "تهانينا! تمت الموافقة على حسابك. يمكنك الآن استخدام الأمر /start للبدء.")
+            push_employee(user.id, "تم تفعيل حسابك. يمكنك الآن تقديم الطلبات.", "✅ تم تفعيل حسابك")
             session.query(NotificationLog).filter_by(request_type='user', target_id=user_id).delete()
             session.commit()
         else:
@@ -426,6 +438,7 @@ def activate_user_web(user_id):
     if res.ok:
         user = session.get(Employee, user_id)
         send_notification(user.telegram_id, "تم تفعيل حسابك في نظام الإجازات. اضغط /start للبدء.")
+        push_employee(user.id, "أُعيد تفعيل حسابك.", "✅ تم تفعيل حسابك")
     return redirect(url_for('manage_employees'))
 
 
@@ -746,6 +759,7 @@ def admin_add_leave():
             employee.telegram_id,
             f"تم إضافة إجازة لك بواسطة الإدارة{note}.\nالتفاصيل: {logic.leave_details(result.request)}\nالسبب: {reason}",
         )
+        push_employee(employee.id, f"{leave_type} {logic.leave_details(result.request)}{note}", "📌 سجّلت الإدارة طلباً لك")
         return redirect(url_for('index'))
 
     return render_template('admin_add_leave.html', employees=employees)

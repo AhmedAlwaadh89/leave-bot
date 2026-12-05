@@ -92,8 +92,100 @@
     {% endfor %}
 </div>
 
+<div class="card p-3 mb-3" id="pushCard">
+    <div class="d-flex justify-content-between align-items-center">
+        <h6 class="mb-0">🔔 الإشعارات</h6>
+        <span class="badge bg-secondary" id="pushStatus">...</span>
+    </div>
+    <p class="small-muted mt-2 mb-2" id="pushHint">
+        {% if me.is_manager %}فعّلها ليصلك إشعار فوري على هاتفك بكل طلب أو تسجيل جديد.{% else %}فعّلها ليصلك إشعار فوري عند الموافقة على طلبك أو رفضه، وعند طلب بديل منك.{% endif %}
+    </p>
+    <div class="d-flex gap-2">
+        <button type="button" class="btn btn-brand flex-fill" id="pushEnable" onclick="enablePush()">تفعيل الإشعارات على هذا الجهاز</button>
+        <button type="button" class="btn btn-outline-secondary d-none" id="pushTest" onclick="testPush()">إشعار تجريبي</button>
+        <button type="button" class="btn btn-outline-danger d-none" id="pushDisable" onclick="disablePush()">إيقاف</button>
+    </div>
+</div>
+
 <div class="text-center mb-2">
     <a href="{{ url_for('portal.change_password') }}" class="small">🔑 تغيير كلمة المرور</a>
 </div>
 <p class="small-muted text-center">💡 لإضافة البوابة كتطبيق: افتح قائمة المتصفح ← "إضافة إلى الشاشة الرئيسية".</p>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    const IOS_HINT = 'على آيفون: افتح البوابة في Safari، اضغط زر المشاركة ⬆️ ثم "إضافة إلى الشاشة الرئيسية"، ثم افتحها من الأيقونة الجديدة وفعّل الإشعارات من هنا.';
+
+    function setPushUI(state, text) {
+        const badge = document.getElementById('pushStatus');
+        const enableBtn = document.getElementById('pushEnable');
+        const testBtn = document.getElementById('pushTest');
+        const disableBtn = document.getElementById('pushDisable');
+        const on = state === 'on';
+        badge.textContent = on ? 'مفعّلة' : (state === 'blocked' ? 'محظورة' : 'غير مفعّلة');
+        badge.className = 'badge ' + (on ? 'bg-success' : (state === 'blocked' ? 'bg-danger' : 'bg-secondary'));
+        enableBtn.classList.toggle('d-none', on);
+        testBtn.classList.toggle('d-none', !on);
+        disableBtn.classList.toggle('d-none', !on);
+        if (text) document.getElementById('pushHint').textContent = text;
+    }
+
+    async function refreshPush() {
+        if (!Push.supported) {
+            setPushUI('off', Push.isIOS && !Push.standalone ? IOS_HINT : 'هذا المتصفح لا يدعم الإشعارات. استخدم Chrome على أندرويد أو Safari على آيفون بعد إضافة البوابة للشاشة الرئيسية.');
+            return;
+        }
+        if (Notification.permission === 'denied') {
+            setPushUI('blocked', 'الإشعارات محظورة لهذا الموقع. فعّلها من إعدادات المتصفح ← إعدادات الموقع ← الإشعارات، ثم أعد فتح الصفحة.');
+            return;
+        }
+        const sub = await Push.current();
+        setPushUI(sub ? 'on' : 'off');
+        if (sub && Notification.permission === 'granted') {
+            // Make sure the server knows this device (e.g. after a new login on a shared phone).
+            fetch('/me/push/subscribe', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.CSRF_TOKEN },
+                body: JSON.stringify(sub.toJSON()),
+            }).catch(() => {});
+        }
+    }
+
+    async function enablePush() {
+        const btn = document.getElementById('pushEnable');
+        btn.disabled = true;
+        try {
+            const res = await Push.enable();
+            if (res.ok) {
+                setPushUI('on', 'تم تفعيل الإشعارات على هذا الجهاز ✅');
+                Push.test();
+            } else if (res.reason === 'ios') {
+                setPushUI('off', IOS_HINT);
+            } else if (res.reason === 'denied') {
+                setPushUI('blocked', 'لم يُسمح بالإشعارات. فعّلها من إعدادات المتصفح للموقع، ثم حاول مرة أخرى.');
+            } else {
+                setPushUI('off', 'تعذّر تفعيل الإشعارات. حاول مرة أخرى بعد قليل.');
+            }
+        } catch (e) {
+            setPushUI('off', 'تعذّر تفعيل الإشعارات: ' + e.message);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function testPush() {
+        const res = await Push.test();
+        document.getElementById('pushHint').textContent = res.ok
+            ? 'أُرسل إشعار تجريبي، يفترض أن يظهر خلال ثوانٍ.'
+            : 'لا يوجد جهاز مفعّل. اضغط "تفعيل الإشعارات" مرة أخرى.';
+    }
+
+    async function disablePush() {
+        await Push.disable();
+        setPushUI('off', 'تم إيقاف الإشعارات على هذا الجهاز.');
+    }
+
+    refreshPush().catch(() => setPushUI('off'));
+</script>
 {% endblock %}

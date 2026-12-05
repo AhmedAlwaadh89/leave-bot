@@ -6,12 +6,24 @@ A fresh Bot instance is created per call so that no httpx client is shared
 across event loops.
 """
 import asyncio
+import base64
+import json
 import logging
 import os
+import threading
+from urllib.parse import urlparse
 
 import telegram
 
-from database import session, NotificationLog, Employee
+from database import session, NotificationLog, Employee, PushSubscription
+
+try:
+    from pywebpush import webpush, WebPushException
+    from py_vapid import Vapid02 as Vapid
+except ImportError:  # pragma: no cover - dependency missing in a broken install
+    webpush = None
+    WebPushException = Exception
+    Vapid = None
 
 logger = logging.getLogger(__name__)
 
@@ -125,3 +137,124 @@ def finalize_leave_notifications(req_id: int, text: str) -> None:
             session.commit()
         except Exception:
             session.rollback()
+
+
+# --------------------------------------------------------------------------
+# Web push (browser / phone notifications for the employee portal)
+# --------------------------------------------------------------------------
+# Only real push services are contacted, so a crafted "subscription" cannot make
+# the server send requests to arbitrary hosts.
+PUSH_SERVICE_HOSTS = (
+    'fcm.googleapis.com',            # Chrome / Android / Edge (Chromium)
+    'android.googleapis.com',
+    'push.services.mozilla.com',     # Firefox
+    'push.apple.com',                # Safari / iPhone (web.push.apple.com)
+    'notify.windows.com',            # legacy Edge
+)
+
+_vapid_lock = threading.Lock()
+_vapid_cache = None
+
+
+def is_allowed_push_endpoint(endpoint) -> bool:
+    try:
+        url = urlparse(endpoint or '')
+    except ValueError:
+        return False
+    host = (url.hostname or '').lower()
+    return url.scheme == 'https' and any(host == h or host.endswith('.' + h) for h in PUSH_SERVICE_HOSTS)
+
+
+def _generate_vapid_pem():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key = ec.generate_private_key(ec.SECP256R1())
+    return key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+
+
+def _vapid():
+    """The server's VAPID key pair, created once and stored in the database."""
+    global _vapid_cache
+    with _vapid_lock:
+        if _vapid_cache is None:
+            from database import get_or_create_setting
+            pem = get_or_create_setting('vapid_private_pem', _generate_vapid_pem)
+            _vapid_cache = Vapid.from_pem(pem.encode())
+        return _vapid_cache
+
+
+def vapid_public_key() -> str:
+    """Public key in the URL-safe base64 form browsers expect as applicationServerKey."""
+    from cryptography.hazmat.primitives import serialization
+    raw = _vapid().public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+
+
+def _vapid_subject() -> str:
+    subject = os.getenv('VAPID_SUBJECT') or os.getenv('RENDER_EXTERNAL_URL')
+    if subject and (subject.startswith('mailto:') or subject.startswith('https://')):
+        return subject
+    return 'mailto:admin@leave-bot.invalid'
+
+
+def send_push(employee_ids, body, title='نظام الإجازات', url='/me', tag=None) -> int:
+    """
+    Deliver a notification to every registered device of the given (active)
+    employees. Expired subscriptions are removed. Returns the number delivered.
+    """
+    ids = sorted({i for i in employee_ids if i})
+    if not ids or webpush is None:
+        return 0
+    subs = (
+        session.query(PushSubscription)
+        .join(Employee, Employee.id == PushSubscription.employee_id)
+        .filter(PushSubscription.employee_id.in_(ids), Employee.status == 'approved')
+        .all()
+    )
+    if not subs:
+        return 0
+    payload = json.dumps({'title': title, 'body': body, 'url': url, 'tag': tag}, ensure_ascii=False)
+    vapid = _vapid()
+    sent, dead = 0, []
+    for sub in subs:
+        if not is_allowed_push_endpoint(sub.endpoint):
+            dead.append(sub)
+            continue
+        try:
+            webpush(
+                subscription_info={'endpoint': sub.endpoint, 'keys': {'p256dh': sub.p256dh, 'auth': sub.auth}},
+                data=payload,
+                vapid_private_key=vapid,
+                vapid_claims={'sub': _vapid_subject()},
+                ttl=24 * 3600,
+                timeout=10,
+                headers={'Urgency': 'high'},
+            )
+            sent += 1
+        except WebPushException as e:
+            status = getattr(getattr(e, 'response', None), 'status_code', None)
+            if status in (404, 410):
+                dead.append(sub)  # the browser unsubscribed or the subscription expired
+            else:
+                logger.warning("Web push to employee %s failed (%s): %s", sub.employee_id, status, e)
+        except Exception as e:
+            logger.warning("Web push to employee %s failed: %s", sub.employee_id, e)
+    if dead:
+        for sub in dead:
+            session.delete(sub)
+        session.commit()
+    return sent
+
+
+def push(employee_ids, body, title='نظام الإجازات', url='/me', tag=None):
+    """Send a web push notification in the background."""
+    ids = [i for i in employee_ids if i]
+    if ids:
+        run_in_background(send_push, ids, body, title=title, url=url, tag=tag)
+
+
+def manager_ids(exclude_employee_id=None):
+    managers = session.query(Employee).filter_by(is_manager=True, status='approved').all()
+    return [m.id for m in managers if m.id != exclude_employee_id]

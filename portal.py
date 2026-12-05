@@ -18,17 +18,19 @@ anyone who has Telegram linked, but nothing depends on them.
 """
 import hashlib
 import logging
+import struct
 import threading
 import time
+import zlib
 
 from functools import wraps
 
-from flask import Blueprint, flash, g, redirect, render_template, request, session as web_session, url_for
+from flask import Blueprint, Response, flash, g, jsonify, redirect, render_template, request, session as web_session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import leave_logic as logic
 import notifier
-from database import Employee, LeaveRequest, session
+from database import Employee, LeaveRequest, PushSubscription, session
 from form_utils import MIN_PASSWORD_LENGTH, normalize_phone, parse_leave_period
 
 logger = logging.getLogger(__name__)
@@ -249,12 +251,19 @@ def register():
 
     _notify(_manager_telegram_ids(),
             f"👤 تسجيل جديد من بوابة الويب ينتظر الموافقة:\nالاسم: {full_name}\nالقسم: {department or '-'}\nالهاتف: {phone}")
+    notifier.push(notifier.manager_ids(), f"{full_name} ({department or 'بدون قسم'}) سجّل وينتظر موافقتك.",
+                  title="👤 تسجيل موظف جديد", url="/me/manage")
     flash("تم إرسال طلب التسجيل للإدارة. ستتمكن من الدخول بعد الموافقة.", "success")
     return redirect(url_for('portal.login'))
 
 
 @bp.route('/logout', methods=['POST'])
 def logout():
+    endpoint = request.form.get('push_endpoint')
+    emp_id = web_session.get('employee_id')
+    if endpoint and emp_id:
+        session.query(PushSubscription).filter_by(endpoint=endpoint, employee_id=emp_id).delete()
+        session.commit()
     _log_out()
     flash("تم تسجيل الخروج.", "success")
     return redirect(url_for('portal.login'))
@@ -369,10 +378,14 @@ def new_request():
     if replacement:
         _notify([replacement.telegram_id],
                 f"طلب بديل: {me.full_name} يطلب أن تكون بديلاً له في إجازته {details}. افتح بوابة الإجازات للرد.")
+        notifier.push([replacement.id], f"{me.full_name} يطلب أن تكون بديلاً له {details}.",
+                      title="🤝 طلب بديل", url="/me")
         flash(f"تم إرسال الطلب #{req.id} إلى {replacement.full_name} للموافقة كبديل، ثم يُرفع للإدارة.", "success")
     else:
         _notify(_manager_telegram_ids(exclude_employee_id=me.id),
                 f"📩 طلب جديد #{req.id} من بوابة الويب\nالموظف: {me.full_name}\nالنوع: {req.leave_type}\nالتفاصيل: {details}\nالسبب: {reason}")
+        notifier.push(notifier.manager_ids(exclude_employee_id=me.id),
+                      f"{me.full_name}: {req.leave_type} {details}", title=f"📩 طلب جديد #{req.id}", url="/me/manage")
         if leave_type == logic.WORK_DUTY:
             flash(f"تم تسجيل مهمة العمل #{req.id} وإرسالها للإدارة. لا تُخصم من رصيدك.", "success")
         else:
@@ -390,6 +403,9 @@ def cancel(req_id):
         return redirect(url_for('portal.home'))
     flash(f"تم إلغاء الطلب #{req_id}.", "success")
     _finalize(req_id, f"↩️ ألغى {me.full_name} الطلب #{req_id} ({logic.leave_details(result.request)}).")
+    if result.request.replacement_approval_status in ('accepted', 'not_required'):
+        notifier.push(notifier.manager_ids(exclude_employee_id=me.id),
+                      f"ألغى {me.full_name} الطلب #{req_id}.", title="↩️ إلغاء طلب", url="/me/manage")
     return redirect(url_for('portal.home'))
 
 
@@ -409,6 +425,11 @@ def replacement_answer(req_id, action):
         session.commit()
         flash(f"شكراً، تم قبولك كبديل لـ {requester.full_name}. رُفع الطلب للإدارة.", "success")
         _notify([requester.telegram_id], f"وافق {me.full_name} على أن يكون بديلاً لك. تم رفع الطلب #{req.id} للإدارة.")
+        notifier.push([requester.id], f"وافق {me.full_name} على أن يكون بديلاً لك. رُفع الطلب #{req.id} للإدارة.",
+                      title="🤝 وافق البديل", url="/me")
+        notifier.push(notifier.manager_ids(exclude_employee_id=requester.id),
+                      f"{requester.full_name}: {req.leave_type} {logic.leave_details(req)} (البديل {me.full_name})",
+                      title=f"📩 طلب جديد #{req.id}", url="/me/manage")
         _notify(_manager_telegram_ids(exclude_employee_id=requester.id),
                 f"📩 طلب جديد #{req.id}\nالموظف: {requester.full_name}\nالنوع: {req.leave_type}\n"
                 f"التفاصيل: {logic.leave_details(req)}\nالبديل: {me.full_name} (وافق)")
@@ -419,6 +440,8 @@ def replacement_answer(req_id, action):
         session.commit()
         flash("تم رفض طلب البديل.", "success")
         _notify([requester.telegram_id], f"رفض {me.full_name} طلب البديل. أُلغي الطلب #{req.id}، يمكنك تقديم طلب جديد ببديل آخر.")
+        notifier.push([requester.id], f"رفض {me.full_name} أن يكون بديلاً لك. أُلغي الطلب #{req.id}، قدّم طلباً ببديل آخر.",
+                      title="🤝 رفض البديل", url="/me")
     return redirect(url_for('portal.home'))
 
 
@@ -497,6 +520,7 @@ def decide(req_id, action):
             note = ""
         flash(f"تمت الموافقة على الطلب #{req_id} للموظف {emp.full_name}{note}.", "success")
         _notify([emp.telegram_id], f"✅ تمت الموافقة على طلبك #{req_id} من قبل {me.full_name}{note}.\nالتفاصيل: {logic.leave_details(req)}")
+        notifier.push([emp.id], f"{req.leave_type} {logic.leave_details(req)}{note}", title=f"✅ تمت الموافقة على طلبك #{req_id}", url="/me")
         _finalize(req_id, f"✅ وافق {me.full_name} على الطلب #{req_id} للموظف {emp.full_name}{note}.\nالتفاصيل: {logic.leave_details(req)}")
     elif action == 'reject':
         result = logic.reject_request(req_id, me.full_name)
@@ -506,6 +530,8 @@ def decide(req_id, action):
         emp = result.request.employee
         flash(f"تم رفض الطلب #{req_id} للموظف {emp.full_name}.", "success")
         _notify([emp.telegram_id], f"❌ تم رفض طلبك #{req_id} من قبل {me.full_name}.")
+        notifier.push([emp.id], f"{result.request.leave_type} {logic.leave_details(result.request)}",
+                      title=f"❌ تم رفض طلبك #{req_id}", url="/me")
         _finalize(req_id, f"❌ رفض {me.full_name} الطلب #{req_id} للموظف {emp.full_name}.")
     else:
         flash("إجراء غير صالح.", "error")
@@ -527,6 +553,8 @@ def manage_user(user_id, action):
         else:
             res = logic.set_employee_status(user_id, logic.EMP_APPROVED, acting_emp_id=me.id)
             flash(f"تمت الموافقة على {target.full_name}." if res.ok else res.error, "success" if res.ok else "error")
+            if res.ok:
+                notifier.push([user_id], "تم تفعيل حسابك. يمكنك الآن تقديم الطلبات.", title="✅ تم تفعيل حسابك", url="/me")
     elif action == 'reject':
         ok, msg, _tid = logic.delete_employee(user_id, acting_emp_id=me.id)
         flash(msg if ok else msg, "success" if ok else "error")
@@ -535,6 +563,172 @@ def manage_user(user_id, action):
         res = logic.set_employee_status(user_id, new_status, acting_emp_id=me.id)
         label = "تم إيقاف الحساب." if action == 'suspend' else "تم تفعيل الحساب."
         flash(label if res.ok else res.error, "success" if res.ok else "error")
+        if res.ok and action == 'activate':
+            notifier.push([user_id], "أُعيد تفعيل حسابك.", title="✅ تم تفعيل حسابك", url="/me")
     else:
         flash("إجراء غير صالح.", "error")
     return redirect(url_for('portal.manage'))
+
+
+# --------------------------------------------------------------------------
+# Web push: service worker, app manifest, icons and subscriptions
+# --------------------------------------------------------------------------
+SERVICE_WORKER_JS = r"""
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; }
+  catch (e) { data = { body: event.data ? event.data.text() : '' }; }
+  const title = data.title || 'نظام الإجازات';
+  const options = {
+    body: data.body || '',
+    dir: 'rtl',
+    lang: 'ar',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    data: { url: data.url || '/me' },
+  };
+  if (data.tag) { options.tag = data.tag; options.renotify = true; }
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || '/me';
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windows) {
+      if ('focus' in client) {
+        try { await client.navigate(url); } catch (e) {}
+        return client.focus();
+      }
+    }
+    return self.clients.openWindow(url);
+  })());
+});
+"""
+
+
+@bp.route('/sw.js')
+def service_worker():
+    resp = Response(SERVICE_WORKER_JS, mimetype='application/javascript')
+    resp.headers['Cache-Control'] = 'no-cache'
+    resp.headers['Service-Worker-Allowed'] = '/'
+    return resp
+
+
+@bp.route('/manifest.webmanifest')
+def manifest():
+    data = {
+        'name': 'بوابة الإجازات',
+        'short_name': 'الإجازات',
+        'start_url': '/me',
+        'scope': '/',
+        'display': 'standalone',
+        'dir': 'rtl',
+        'lang': 'ar',
+        'background_color': '#f4f5fb',
+        'theme_color': '#5b5bd6',
+        'icons': [
+            {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
+            {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any maskable'},
+        ],
+    }
+    resp = jsonify(data)
+    resp.mimetype = 'application/manifest+json'
+    return resp
+
+
+_ICON_CACHE = {}
+
+
+def _icon_png(size):
+    """A simple app icon (purple gradient with a white calendar), generated without image libraries."""
+    if size in _ICON_CACHE:
+        return _ICON_CACHE[size]
+    top, bottom = (0x66, 0x7e, 0xea), (0x76, 0x4b, 0xa2)
+    cal_l, cal_r, cal_t, cal_b = int(size * .25), int(size * .75), int(size * .28), int(size * .74)
+    header_b = int(size * .40)
+    rows = []
+    for y in range(size):
+        k = y / max(1, size - 1)
+        bg = bytes(int(top[i] + (bottom[i] - top[i]) * k) for i in range(3))
+        row = bytearray(b'\x00')
+        for x in range(size):
+            if cal_l <= x < cal_r and cal_t <= y < cal_b:
+                if y < header_b:
+                    row += bytes((0xf5, 0x9e, 0x0b))  # calendar header
+                else:
+                    cell = ((x - cal_l) * 3 // max(1, cal_r - cal_l), (y - header_b) * 3 // max(1, cal_b - header_b))
+                    row += bytes((0xe8, 0xea, 0xf6)) if cell == (2, 2) else b'\xff\xff\xff'
+            else:
+                row += bg
+        rows.append(bytes(row))
+
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+
+    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)) \
+        + chunk(b'IDAT', zlib.compress(b''.join(rows), 9)) + chunk(b'IEND', b'')
+    _ICON_CACHE[size] = png
+    return png
+
+
+@bp.route('/icon-<int:size>.png')
+def icon(size):
+    if size not in (180, 192, 512):
+        return Response(status=404)
+    resp = Response(_icon_png(size), mimetype='image/png')
+    resp.headers['Cache-Control'] = 'public, max-age=604800'
+    return resp
+
+
+@bp.route('/push/key')
+def push_key():
+    resp = Response(notifier.vapid_public_key(), mimetype='text/plain')
+    resp.headers['Cache-Control'] = 'no-cache'
+    return resp
+
+
+@bp.route('/me/push/subscribe', methods=['POST'])
+@login_required
+def push_subscribe():
+    data = request.get_json(silent=True) or {}
+    endpoint = data.get('endpoint') or ''
+    keys = data.get('keys') or {}
+    p256dh, auth = keys.get('p256dh'), keys.get('auth')
+    if not (isinstance(endpoint, str) and len(endpoint) <= 2000 and notifier.is_allowed_push_endpoint(endpoint)
+            and isinstance(p256dh, str) and isinstance(auth, str) and 0 < len(p256dh) <= 200 and 0 < len(auth) <= 100):
+        return jsonify({'ok': False, 'error': 'invalid subscription'}), 400
+    sub = session.query(PushSubscription).filter_by(endpoint=endpoint).first()
+    if sub is None:
+        sub = PushSubscription(endpoint=endpoint)
+        session.add(sub)
+    sub.employee_id = g.employee.id  # a shared phone belongs to whoever signed in last
+    sub.p256dh = p256dh
+    sub.auth = auth
+    sub.user_agent = (request.headers.get('User-Agent') or '')[:300]
+    session.commit()
+    return jsonify({'ok': True})
+
+
+@bp.route('/me/push/unsubscribe', methods=['POST'])
+@login_required
+def push_unsubscribe():
+    endpoint = (request.get_json(silent=True) or {}).get('endpoint')
+    if endpoint:
+        session.query(PushSubscription).filter_by(endpoint=endpoint, employee_id=g.employee.id).delete()
+        session.commit()
+    return jsonify({'ok': True})
+
+
+@bp.route('/me/push/test', methods=['POST'])
+@login_required
+def push_test():
+    devices = session.query(PushSubscription).filter_by(employee_id=g.employee.id).count()
+    if not devices:
+        return jsonify({'ok': False, 'devices': 0})
+    notifier.push([g.employee.id], "الإشعارات تعمل على هذا الجهاز ✅", title="إشعار تجريبي", url="/me", tag="test")
+    return jsonify({'ok': True, 'devices': devices})
